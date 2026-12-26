@@ -1,0 +1,39 @@
+# All runtime configuration. Policy constants are deliberately absent: the
+# allowed cancellation reasons and refund terms come from the written retail
+# policy and live in src/eligibility.py, where tests pin them. Changing those
+# changes what is correct, so they are not a setting.
+
+llm:
+  # litellm routes on the prefix. ollama_chat/ reaches Ollama's chat endpoint,
+  # which carries tool definitions; plain ollama/ does not, and tool calling
+  # then fails silently.
+  model: ollama_chat/qwen3:14b
+
+  # Ollama runs on the WSL/Docker host, not in the container. localhost:11434
+  # will not resolve from inside one.
+  api_base: http://host.docker.internal:11434
+
+  # Zero, so a scenario replays identically. Raise it only to study variance.
+  temperature: 0.0
+
+  timeout_seconds: 180
+  max_tokens: 1024
+
+agent:
+  # Ceiling on model turns in one conversation, so a confused run ends.
+  max_steps: 20
+
+  # An identical tool call against unchanged state this many times in a row
+  # ends the investigation and asks the customer instead.
+  max_repeated_calls: 2
+
+data:
+  # Fetched by scripts/fetch_data.sh. Never committed.
+  tau2_dir: data/retail
+
+  # Rebuilt from tau2_dir on demand, so deleting it costs nothing.
+  sandbox_db: data/sandbox.db
+
+trace:
+  enabled: true
+  path: data/traces

@@ -1,0 +1,31 @@
+[project]
+name = "retail-support-agent"
+version = "0.1.0"
+description = "Order support agent for a retail sandbox: the model identifies the order, code checks eligibility and commits."
+requires-python = ">=3.11"
+# litellm is the only provider boundary: one call site in src/llm.py, so the
+# agent runs on Ollama, an API provider, or anything else litellm routes to.
+dependencies = [
+    "litellm>=1.70",
+    # Imported directly by src/config.py, so declared rather than inherited
+    # from litellm's dependency tree.
+    "pydantic>=2",
+    "pyyaml>=6",
+]
+
+# An application, not a library. Modules sit flat in src/ and reach the tests
+# through the pythonpath below.
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["src"]
+
+# A dependency group rather than an optional extra, so `uv run pytest` works in
+# a fresh clone with no flags.
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
