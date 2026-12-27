@@ -295,3 +295,10 @@ def test_a_proposal_cannot_cancel_an_order_it_does_not_name(db):
     assert get_order_for_customer(db, order_id="#W1002", customer_id=OWNER).status == (
         "pending"
     )
+
+
+def test_a_path_with_a_stray_space_is_quoted_in_the_error(db):
+    # " data/retail" is a different directory from "data/retail". The quotes
+    # are the only thing that makes the typo visible.
+    with pytest.raises(FileNotFoundError, match=r"' data/retail/db\.json'"):
+        import_orders(db, " data/retail/db.json")

@@ -66,9 +66,11 @@ def import_orders(db: sqlite3.Connection, source_path: str | Path) -> int:
     except FileNotFoundError:
         # The tests build their own fixtures, so this only fires when someone
         # runs the agent before fetching the source data.
+        # Quoted, so a stray leading space in config.yaml is visible rather
+        # than invisible in the message that reports the path.
         raise FileNotFoundError(
-            f"{source_path} is missing. Run scripts/fetch_data.sh to download "
-            "the tau2-bench retail data."
+            f"{str(source_path)!r} is missing. Run scripts/fetch_data.sh to "
+            "download the tau2-bench retail data."
         ) from None
     users = raw["users"]
     rows = [
