@@ -9,6 +9,7 @@ be cancelled; that stays in workflow.py.
 """
 
 import json
+import logging
 import operator
 import sqlite3
 from dataclasses import dataclass
@@ -20,9 +21,19 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 
 from config import Settings
-from llm import ModelReply, Transport, complete
+from llm import (
+    ConversationRejected,
+    ModelMisconfigured,
+    ModelReply,
+    ModelUnavailable,
+    ReplyTruncated,
+    Transport,
+    complete,
+)
 from loop_guard import LoopGuard
 from tools import TOOLS, ToolError, ToolResult, run_tool
+
+logger = logging.getLogger(__name__)
 
 # Names no example order id, for the same reason tools.py does not: a small
 # model copies it.
@@ -57,6 +68,36 @@ class StopReason(StrEnum):
     ANSWERED = "answered"
     LOOP_DETECTED = "loop_detected"
     MAX_STEPS = "max_steps"
+    MODEL_UNAVAILABLE = "model_unavailable"
+    MODEL_MISCONFIGURED = "model_misconfigured"
+    CONVERSATION_REJECTED = "conversation_rejected"
+    REPLY_TRUNCATED = "reply_truncated"
+
+
+# How each model failure ends the turn: the reason, how loudly the operator
+# hears about it, and what the customer reads.
+MODEL_FAILURES = {
+    ModelUnavailable: (
+        StopReason.MODEL_UNAVAILABLE,
+        logging.WARNING,
+        "I'm having technical trouble right now. Please try again in a moment.",
+    ),
+    ModelMisconfigured: (
+        StopReason.MODEL_MISCONFIGURED,
+        logging.ERROR,
+        "I can't help with this right now. Please contact our support team.",
+    ),
+    ConversationRejected: (
+        StopReason.CONVERSATION_REJECTED,
+        logging.WARNING,
+        "I can't continue this conversation. Please start a new one.",
+    ),
+    ReplyTruncated: (
+        StopReason.REPLY_TRUNCATED,
+        logging.WARNING,
+        "My answer was cut off. Could you ask about one thing at a time?",
+    ),
+}
 
 
 class AgentState(TypedDict):
@@ -93,17 +134,34 @@ class TurnResult:
 
 
 def call_model(state: AgentState, runtime: Runtime[TurnContext]) -> dict:
-    """Ask the model what to do next: answer, or look something up."""
+    """Ask the model what to do next: answer, or look something up.
+
+    A model failure ends the turn with a reply instead of raising, so the
+    customer hears something and finished lookups stay in the history. Any
+    other exception is a bug and still raises.
+    """
     context = runtime.context
-    reply = complete(
-        [{"role": "system", "content": SYSTEM_PROMPT}, *state["messages"]],
-        settings=context.settings.llm,
-        tools=TOOLS,
-        transport=context.transport,
-    )
+    # Counts attempts, so a call that failed is included.
+    model_calls = state["model_calls"] + 1
+    try:
+        reply = complete(
+            [{"role": "system", "content": SYSTEM_PROMPT}, *state["messages"]],
+            settings=context.settings.llm,
+            tools=TOOLS,
+            transport=context.transport,
+        )
+    except tuple(MODEL_FAILURES) as error:
+        reason, level, apology = MODEL_FAILURES[type(error)]
+        # llm.py keeps provider text out of its errors, so this cannot log a key.
+        logger.log(level, "Model failure: reason=%s detail=%s", reason.value, error)
+        return {
+            "messages": [{"role": "assistant", "content": apology}],
+            "model_calls": model_calls,
+            "stop_reason": reason,
+        }
     return {
         "messages": [_assistant_message(reply)],
-        "model_calls": state["model_calls"] + 1,
+        "model_calls": model_calls,
         # Text beside a tool call is the model thinking aloud, not the answer.
         "stop_reason": None if reply.tool_calls else StopReason.ANSWERED,
     }

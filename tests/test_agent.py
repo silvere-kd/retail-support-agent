@@ -1,9 +1,11 @@
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import agent
 from agent import NOT_FOUND_REPLY, OUT_OF_STEPS_REPLY, StopReason, run_turn
 from config import AgentSettings, load_config
 from conftest import OWNER
@@ -16,7 +18,7 @@ CANCELLED = "#W1004"
 SOMEONE_ELSES = "#W1003"
 
 
-def says(text, *lookups):
+def says(text, *lookups, finish_reason="stop"):
     """A model reply: some text, and any (id, arguments) lookups it asks for."""
     calls = [
         SimpleNamespace(
@@ -26,7 +28,9 @@ def says(text, *lookups):
         for call_id, arguments in lookups
     ]
     message = SimpleNamespace(content=text, tool_calls=calls or None)
-    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason=finish_reason)]
+    )
 
 
 def order(order_id):
@@ -34,7 +38,8 @@ def order(order_id):
 
 
 class ScriptedModel:
-    """Gives fixed replies in order and keeps every request it was sent."""
+    """Gives fixed replies in order and keeps every request it was sent. An
+    exception in the script is raised, as a failing provider would."""
 
     def __init__(self, *replies):
         self._replies = list(replies)
@@ -42,7 +47,10 @@ class ScriptedModel:
 
     def __call__(self, **request):
         self.requests.append(request)
-        return self._replies.pop(0)
+        reply = self._replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 @pytest.fixture
@@ -298,3 +306,116 @@ def test_the_next_customer_message_starts_with_a_fresh_guard_and_budget(ask):
 
     assert second.stop_reason is StopReason.ANSWERED
     assert second.model_calls == 2
+
+
+def provider_error(status, text="provider failed", name="ProviderError"):
+    return type(name, (Exception,), {"status_code": status})(text)
+
+
+FAILURES = [
+    (provider_error(503), StopReason.MODEL_UNAVAILABLE, logging.WARNING, "try again"),
+    (provider_error(401), StopReason.MODEL_MISCONFIGURED, logging.ERROR, "support team"),
+    (
+        provider_error(400, name="ContextWindowExceededError"),
+        StopReason.CONVERSATION_REJECTED,
+        logging.WARNING,
+        "start a new one",
+    ),
+    (
+        says("Your order has been cancelled and", finish_reason="length"),
+        StopReason.REPLY_TRUNCATED,
+        logging.WARNING,
+        "cut off",
+    ),
+    (
+        says("Your order has been", finish_reason="content_filter"),
+        StopReason.CONVERSATION_REJECTED,
+        logging.WARNING,
+        "start a new one",
+    ),
+]
+
+
+@pytest.mark.parametrize("failure, reason, level, advice", FAILURES)
+def test_a_model_failure_ends_the_turn_with_a_reply(ask, caplog, failure, reason, level, advice):
+    result = ask("Status of #W1001?", ScriptedModel(failure))
+
+    assert result.stop_reason is reason
+    assert advice in result.reply
+    assert result.model_calls == 1
+    assert result.history == [
+        {"role": "user", "content": "Status of #W1001?"},
+        {"role": "assistant", "content": result.reply},
+    ]
+    # The operator learns what failed and on which model.
+    [record] = [r for r in caplog.records if r.name == "agent"]
+    assert record.levelno == level
+    assert f"reason={reason.value}" in record.getMessage()
+    assert "ollama_chat/" in record.getMessage()
+
+
+def test_the_log_tells_a_rejected_key_from_an_unknown_model(ask, caplog):
+    # Both are misconfigured, and the operator fixes them differently.
+    for status in (401, 404):
+        ask("Status of #W1001?", ScriptedModel(provider_error(status)))
+    assert "status=401" in caplog.messages[0]
+    assert "status=404" in caplog.messages[1]
+
+
+def test_a_failure_after_a_lookup_keeps_the_lookup(ask):
+    model = ScriptedModel(says("", ("c1", order(PENDING))), provider_error(500))
+
+    result = ask("Status of #W1001?", model)
+
+    assert result.stop_reason is StopReason.MODEL_UNAVAILABLE
+    assert result.model_calls == 2
+    assert [m["role"] for m in result.history] == ["user", "assistant", "tool", "assistant"]
+    assert tool_results(result.history)["c1"]["order"]["status"] == "pending"
+
+
+def test_after_an_outage_the_customer_can_carry_on(ask, queries):
+    first = ask(
+        "Status of #W1001?",
+        ScriptedModel(says("", ("c1", order(PENDING))), provider_error(500)),
+    )
+
+    model = ScriptedModel(says("It is pending."))
+    second = ask("Try again please", model, history=first.history)
+
+    # The model is shown the question and the lookup from before the outage.
+    seen = model.requests[0]["messages"]
+    assert {"role": "user", "content": "Status of #W1001?"} in seen
+    assert tool_results(seen)["c1"]["order"]["status"] == "pending"
+    assert second.stop_reason is StopReason.ANSWERED
+    assert len(queries) == 1
+
+
+@pytest.mark.parametrize(
+    "status, name",
+    [(401, "ProviderError"), (500, "ProviderError"), (400, "ContextWindowExceededError")],
+)
+def test_a_key_in_a_provider_error_reaches_nobody(ask, caplog, status, name):
+    caplog.set_level(logging.DEBUG)
+    leaky = provider_error(status, "bad key sk-secret-123", name)
+
+    result = ask("Status of #W1001?", ScriptedModel(leaky))
+
+    assert "sk-secret-123" not in json.dumps([result.reply, result.history])
+    # caplog.text includes tracebacks, so logging the exception would fail too.
+    assert caplog.records
+    assert "sk-secret-123" not in caplog.text
+
+
+@pytest.mark.parametrize("bug", [TypeError("a bug"), AssertionError("a bug")])
+def test_a_bug_inside_the_transport_still_raises(ask, bug):
+    with pytest.raises(type(bug), match="a bug"):
+        ask("Status of #W1001?", ScriptedModel(bug))
+
+
+def test_a_bug_in_our_own_code_still_raises(ask, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("a bug, not an outage")
+
+    monkeypatch.setattr(agent, "complete", broken)
+    with pytest.raises(RuntimeError, match="a bug"):
+        ask("Status of #W1001?", ScriptedModel())

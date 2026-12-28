@@ -1,12 +1,16 @@
+import importlib.util
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from config import LlmSettings
 from llm import (
+    ConversationRejected,
     ModelMisconfigured,
     ModelReply,
     ModelUnavailable,
+    ReplyTruncated,
     ToolCall,
     complete,
 )
@@ -27,10 +31,12 @@ def settings(**overrides):
     )
 
 
-def reply(content=None, tool_calls=None):
+def reply(content=None, tool_calls=None, finish_reason="stop"):
     """A response shaped like litellm's."""
     message = SimpleNamespace(content=content, tool_calls=tool_calls)
-    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason=finish_reason)]
+    )
 
 
 def tool_call(call_id, name, arguments):
@@ -160,9 +166,9 @@ def test_the_prefix_is_checked_before_anything_is_sent():
 
 @pytest.mark.parametrize(
     "error",
-    [ConnectionError("refused"), TimeoutError("timed out"), RuntimeError("boom")],
+    [ConnectionError("refused"), TimeoutError("timed out")],
 )
-def test_any_provider_failure_becomes_model_unavailable(error):
+def test_a_socket_failure_becomes_model_unavailable(error):
     sent = Recorder(error=error)
     with pytest.raises(ModelUnavailable, match="ollama_chat/qwen3:14b"):
         complete(MESSAGES, settings=settings(), transport=sent)
@@ -218,7 +224,7 @@ def test_a_tool_call_without_an_id_is_refused(call_id):
     sent = Recorder(
         reply("", [tool_call(call_id, "get_order_details", '{"order_id": "#W1"}')])
     )
-    with pytest.raises(ModelUnavailable, match="get_order_details"):
+    with pytest.raises(ModelUnavailable, match="no id"):
         complete(MESSAGES, settings=settings(), transport=sent)
 
 
@@ -269,5 +275,77 @@ def test_two_tool_calls_sharing_an_id_are_refused():
             ],
         )
     )
-    with pytest.raises(ModelUnavailable, match="two tool calls with the id 'c1'"):
+    with pytest.raises(ModelUnavailable, match="two tool calls with one id"):
+        complete(MESSAGES, settings=settings(), transport=sent)
+
+
+# Written out rather than read from CONVERSATION_ERRORS, so dropping a name
+# there fails here.
+REFUSALS = ["ContextWindowExceededError", "ContentPolicyViolationError"]
+
+
+@pytest.mark.parametrize("name", REFUSALS)
+def test_a_refused_conversation_is_not_blamed_on_the_configuration(name):
+    # Both carry a 400, the same status as a malformed request.
+    refused = type(name, (Exception,), {"status_code": 400})("too long")
+    with pytest.raises(ConversationRejected, match=name):
+        complete(MESSAGES, settings=settings(), transport=Recorder(error=refused))
+
+
+def test_litellm_still_uses_the_names_we_match_on():
+    # Read as text: importing litellm is slow and can reach the network.
+    package = importlib.util.find_spec("litellm").submodule_search_locations[0]
+    source = (Path(package) / "exceptions.py").read_text(encoding="utf-8")
+    for name in REFUSALS:
+        assert f"class {name}(" in source
+
+
+@pytest.mark.parametrize(
+    "bug",
+    [
+        TypeError("a bug"),
+        AssertionError("a bug"),
+        KeyError("a bug"),
+        # Both are OSErrors, like a refused connection, but no provider failed.
+        FileNotFoundError("a bug"),
+        PermissionError("a bug"),
+    ],
+)
+def test_a_bug_in_the_transport_is_not_reported_as_an_outage(bug):
+    with pytest.raises(type(bug), match="a bug"):
+        complete(MESSAGES, settings=settings(), transport=Recorder(error=bug))
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 500])
+def test_errors_never_repeat_what_the_provider_wrote(status):
+    leaky = Refused(status, "invalid key sk-secret-123")
+    with pytest.raises((ModelMisconfigured, ModelUnavailable)) as raised:
+        complete(MESSAGES, settings=settings(), transport=Recorder(error=leaky))
+    assert "sk-secret-123" not in str(raised.value)
+
+
+def test_the_provider_client_is_told_not_to_retry():
+    # The OpenAI client otherwise sends one failing request three times.
+    sent = Recorder()
+    complete(MESSAGES, settings=settings(), transport=sent)
+    assert sent.request["max_retries"] == 0
+
+
+CUT_OFF_CALL = [tool_call("c1", "get_order_details", '{"order_id": "#W1')]
+
+
+@pytest.mark.parametrize("content", [None, "Your order has been"])
+def test_a_filtered_reply_is_refused_even_when_some_text_arrived(content):
+    sent = Recorder(reply(content, finish_reason="content_filter"))
+    with pytest.raises(ConversationRejected):
+        complete(MESSAGES, settings=settings(), transport=sent)
+
+
+@pytest.mark.parametrize(
+    "content, calls",
+    [("Your order has been cancelled and", None), ("", None), (None, CUT_OFF_CALL)],
+)
+def test_a_reply_cut_off_at_the_token_limit_is_refused(content, calls):
+    sent = Recorder(reply(content, calls, finish_reason="length"))
+    with pytest.raises(ReplyTruncated, match="max_tokens"):
         complete(MESSAGES, settings=settings(), transport=sent)
