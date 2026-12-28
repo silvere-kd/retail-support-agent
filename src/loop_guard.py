@@ -24,9 +24,9 @@ class LoopGuard:
     def observe(self, *, order_id: str, result: ToolResult) -> bool:
         """Record one lookup. True means stop calling tools and speak.
 
-        order_id is passed in rather than read off the result because a failed
-        lookup does not carry it: run_tool answers order_not_found with no id.
-        Without it, two different missing orders would count as one repeat.
+        order_id is what the model asked for, ToolResult.requested_order_id.
+        result.order is empty on a miss, so without the requested id two
+        different missing orders would count as one repeat.
         """
         seen = (order_id, _outcome(result))
         if seen == self._last:

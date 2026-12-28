@@ -16,7 +16,11 @@ def call(db, arguments, name="get_order_details", customer_id=OWNER):
 
 def test_an_owned_order_returns_its_id_and_status(db):
     result = call(db, {"order_id": OWNED})
-    assert result == ToolResult(True, order={"order_id": OWNED, "status": "pending"})
+    assert result == ToolResult(
+        True,
+        order={"order_id": OWNED, "status": "pending"},
+        requested_order_id=OWNED,
+    )
 
 
 def test_the_payload_exposes_nothing_but_the_id_and_status(db):
@@ -32,8 +36,15 @@ def test_arguments_arrive_as_a_json_string_from_litellm(db):
 def test_a_missing_order_and_another_customers_order_look_identical(db):
     missing = call(db, {"order_id": MISSING})
     theirs = call(db, {"order_id": THEIRS})
-    assert missing == theirs
+    # Compared as the model sees them. The results themselves differ, because
+    # each remembers which order was asked for.
+    assert missing.to_payload() == theirs.to_payload()
     assert missing.to_payload() == {"ok": False, "error": "order_not_found"}
+
+
+def test_a_miss_remembers_which_order_was_asked_for(db):
+    assert call(db, {"order_id": MISSING}).requested_order_id == MISSING
+    assert call(db, {"order_id": THEIRS}).requested_order_id == THEIRS
 
 
 @pytest.mark.parametrize(

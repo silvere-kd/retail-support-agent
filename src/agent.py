@@ -21,7 +21,8 @@ from langgraph.runtime import Runtime
 
 from config import Settings
 from llm import ModelReply, Transport, complete
-from tools import TOOLS, run_tool
+from loop_guard import LoopGuard
+from tools import TOOLS, ToolError, ToolResult, run_tool
 
 # Names no example order id, for the same reason tools.py does not: a small
 # model copies it.
@@ -39,9 +40,23 @@ one, ask for it. Never guess an order id.
 their account and ask them to check the id.
 - Answer in one or two plain sentences."""
 
+# Fixed text. The order id came from the model, so repeating it here would let
+# the model put words in the application's mouth.
+NOT_FOUND_REPLY = (
+    "I couldn't find that order on your account. "
+    "Could you check the order number?"
+)
+
+OUT_OF_STEPS_REPLY = (
+    "I'm having trouble with this one. Which order number are you asking "
+    "about, and what would you like to know?"
+)
+
 
 class StopReason(StrEnum):
     ANSWERED = "answered"
+    LOOP_DETECTED = "loop_detected"
+    MAX_STEPS = "max_steps"
 
 
 class AgentState(TypedDict):
@@ -64,6 +79,8 @@ class TurnContext:
     customer_id: str
     settings: Settings
     transport: Transport | None
+    # Counts repeats, so it must be new for every customer turn.
+    guard: LoopGuard
 
 
 @dataclass(frozen=True)
@@ -93,28 +110,57 @@ def call_model(state: AgentState, runtime: Runtime[TurnContext]) -> dict:
 
 
 def execute_tools(state: AgentState, runtime: Runtime[TurnContext]) -> dict:
-    """Run every lookup the model asked for, each answered under its own id."""
+    """Run the lookups the model asked for, and end the turn if it is stuck.
+
+    When a limit trips, the reply is written here. Asking the model to explain
+    its own loop would hand control back to the part that is confused.
+    """
     context = runtime.context
-    results = []
+    messages = []
+    repeated: ToolResult | None = None
     for call in state["messages"][-1]["tool_calls"]:
-        result = run_tool(
-            context.db,
-            customer_id=context.customer_id,
-            name=call["function"]["name"],
-            arguments=call["function"]["arguments"],
-        )
-        results.append(
+        if repeated:
+            # Not run, but every request still gets an answer under its id.
+            result = ToolResult(False, error=ToolError.SKIPPED_AFTER_LIMIT)
+        else:
+            result = run_tool(
+                context.db,
+                customer_id=context.customer_id,
+                name=call["function"]["name"],
+                arguments=call["function"]["arguments"],
+            )
+            # No order id means a garbled request. The model may correct it, so
+            # only max_steps limits those.
+            order_id = result.requested_order_id
+            if order_id is not None and context.guard.observe(
+                order_id=order_id, result=result
+            ):
+                repeated = result
+        messages.append(
             {
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "content": json.dumps(result.to_payload()),
             }
         )
-    return {"messages": results}
+
+    # A repeat outranks running out of steps: its reply is more specific.
+    if repeated:
+        reason, reply = StopReason.LOOP_DETECTED, _repeated_reply(repeated)
+    elif state["model_calls"] >= context.settings.agent.max_steps:
+        reason, reply = StopReason.MAX_STEPS, OUT_OF_STEPS_REPLY
+    else:
+        return {"messages": messages}
+    messages.append({"role": "assistant", "content": reply})
+    return {"messages": messages, "stop_reason": reason}
 
 
 def route_after_model(state: AgentState) -> str:
     return "execute_tools" if state["stop_reason"] is None else END
+
+
+def route_after_tools(state: AgentState) -> str:
+    return "call_model" if state["stop_reason"] is None else END
 
 
 def build_graph() -> CompiledStateGraph:
@@ -123,7 +169,7 @@ def build_graph() -> CompiledStateGraph:
     graph.add_node("execute_tools", execute_tools)
     graph.add_edge(START, "call_model")
     graph.add_conditional_edges("call_model", route_after_model, ["execute_tools", END])
-    graph.add_edge("execute_tools", "call_model")
+    graph.add_conditional_edges("execute_tools", route_after_tools, ["call_model", END])
     return graph.compile()
 
 
@@ -142,7 +188,13 @@ def run_turn(
     """Run one customer turn, from their message to the agent's reply."""
     final = GRAPH.invoke(
         {"messages": messages, "model_calls": 0, "stop_reason": None},
-        context=TurnContext(db, customer_id, settings, transport),
+        context=TurnContext(
+            db,
+            customer_id,
+            settings,
+            transport,
+            LoopGuard(settings.agent.max_repeated_calls),
+        ),
     )
     return TurnResult(
         reply=final["messages"][-1]["content"],
@@ -150,6 +202,14 @@ def run_turn(
         stop_reason=final["stop_reason"],
         model_calls=final["model_calls"],
     )
+
+
+def _repeated_reply(result: ToolResult) -> str:
+    """What to tell the customer, using nothing the model wrote."""
+    if result.ok:
+        # Both values were read from the database.
+        return f"Order {result.order['order_id']} is {result.order['status']}."
+    return NOT_FOUND_REPLY
 
 
 def _assistant_message(reply: ModelReply) -> dict:

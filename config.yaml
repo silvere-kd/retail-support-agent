@@ -20,7 +20,7 @@ llm:
   max_tokens: 1024
 
 agent:
-  # Ceiling on model turns in one conversation, so a confused run ends.
+  # Ceiling on model calls per customer message, so a confused turn ends.
   max_steps: 20
 
   # An identical tool call against unchanged state this many times in a row

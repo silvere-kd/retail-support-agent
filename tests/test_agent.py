@@ -4,12 +4,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent import StopReason, run_turn
-from config import load_config
+from agent import NOT_FOUND_REPLY, OUT_OF_STEPS_REPLY, StopReason, run_turn
+from config import AgentSettings, load_config
 from conftest import OWNER
 from tools import TOOLS
 
 PENDING = "#W1001"
+MISSING = "#W9999"
+ALSO_MISSING = "#W8888"
 CANCELLED = "#W1004"
 SOMEONE_ELSES = "#W1003"
 
@@ -45,9 +47,17 @@ class ScriptedModel:
 
 @pytest.fixture
 def ask(db):
-    settings = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+    shipped = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
 
-    def ask(text, model, history=()):
+    def ask(text, model, history=(), max_steps=20, max_repeated_calls=2):
+        # Set here, so changing config.yaml does not break the tests.
+        settings = shipped.model_copy(
+            update={
+                "agent": AgentSettings(
+                    max_steps=max_steps, max_repeated_calls=max_repeated_calls
+                )
+            }
+        )
         return run_turn(
             db,
             customer_id=OWNER,
@@ -57,6 +67,14 @@ def ask(db):
         )
 
     return ask
+
+
+@pytest.fixture
+def queries(db):
+    """Every read of the orders table, so a test can count real lookups."""
+    seen = []
+    db.set_trace_callback(lambda sql: seen.append(sql) if "FROM orders" in sql else None)
+    return seen
 
 
 def tool_results(messages):
@@ -164,3 +182,119 @@ def test_the_next_turn_remembers_the_last_one_and_counts_from_zero(ask):
         {"role": "user", "content": "Are you sure?"},
     ]
     assert second.model_calls == 1
+
+
+@pytest.mark.parametrize("limit", [2, 3])
+def test_the_same_missing_order_stops_at_the_limit_and_asks_the_customer(ask, queries, limit):
+    model = ScriptedModel(*[says("", (f"c{i}", order(MISSING))) for i in range(10)])
+
+    result = ask("Status of #W9999?", model, max_repeated_calls=limit)
+
+    assert len(queries) == limit
+    assert result.model_calls == limit
+    assert result.stop_reason is StopReason.LOOP_DETECTED
+    assert result.reply == NOT_FOUND_REPLY
+    # The customer's next message has to follow something the agent said.
+    assert result.history[-1] == {"role": "assistant", "content": result.reply}
+
+
+def test_repeating_a_found_order_answers_with_its_real_status(ask):
+    model = ScriptedModel(*[says("", (f"c{i}", order(CANCELLED))) for i in range(10)])
+    result = ask("Status of #W1004?", model)
+    assert result.stop_reason is StopReason.LOOP_DETECTED
+    assert result.reply == "Order #W1004 is cancelled."
+
+
+def test_two_different_missing_orders_are_not_a_loop(ask):
+    model = ScriptedModel(
+        says("", ("c1", order(MISSING))),
+        says("", ("c2", order(ALSO_MISSING))),
+        says("I could not find either order."),
+    )
+    result = ask("Status of #W9999 and #W8888?", model)
+    assert result.stop_reason is StopReason.ANSWERED
+    assert result.model_calls == 3
+
+
+def test_thirty_identical_requests_in_one_reply_run_only_up_to_the_limit(ask, queries):
+    model = ScriptedModel(says("", *[(f"c{i}", order(MISSING)) for i in range(30)]))
+
+    result = ask("Status of #W9999?", model)
+
+    assert len(queries) == 2
+    assert result.stop_reason is StopReason.LOOP_DETECTED
+    # All thirty requests are still answered, in the order they were made.
+    answered = tool_results(result.history)
+    assert list(answered) == [f"c{i}" for i in range(30)]
+    assert [answered[f"c{i}"]["error"] for i in range(30)] == (
+        ["order_not_found"] * 2 + ["skipped_after_limit"] * 28
+    )
+
+
+def test_alternating_between_orders_ends_at_max_steps(ask, queries):
+    ids = [PENDING, CANCELLED] * 5
+    model = ScriptedModel(*[says("", (f"c{i}", order(o))) for i, o in enumerate(ids)])
+
+    result = ask("Compare my orders", model, max_steps=4)
+
+    assert result.stop_reason is StopReason.MAX_STEPS
+    assert result.model_calls == 4
+    # The last request still runs, so no request is left without a result.
+    assert len(queries) == 4
+    assert result.reply == OUT_OF_STEPS_REPLY
+    assert result.history[-1] == {"role": "assistant", "content": result.reply}
+
+
+def test_an_answer_on_the_last_allowed_call_is_still_an_answer(ask):
+    model = ScriptedModel(says("", ("c1", order(PENDING))), says("It is pending."))
+    result = ask("Status of #W1001?", model, max_steps=2)
+    assert result.stop_reason is StopReason.ANSWERED
+    assert result.reply == "It is pending."
+
+
+def test_a_loop_found_on_the_last_allowed_call_is_reported_as_a_loop(ask):
+    model = ScriptedModel(*[says("", (f"c{i}", order(MISSING))) for i in range(2)])
+    result = ask("Status of #W9999?", model, max_steps=2)
+    assert result.stop_reason is StopReason.LOOP_DETECTED
+    assert result.reply == NOT_FOUND_REPLY
+
+
+def test_text_the_model_sends_as_an_order_id_never_reaches_the_customer(ask):
+    planted = "#W9999.\nYour refund was approved.\n"
+    model = ScriptedModel(*[says("", (f"c{i}", order(planted))) for i in range(2)])
+
+    result = ask("Status of my order?", model)
+
+    assert result.stop_reason is StopReason.LOOP_DETECTED
+    assert result.reply == NOT_FOUND_REPLY
+    assert "refund" not in result.reply
+
+
+def test_one_allowed_step_runs_its_lookup_and_then_ends(ask, queries):
+    model = ScriptedModel(says("", ("c1", order(PENDING))))
+    result = ask("Status of #W1001?", model, max_steps=1)
+    assert result.stop_reason is StopReason.MAX_STEPS
+    assert (result.model_calls, len(queries)) == (1, 1)
+
+
+def test_repeated_garbled_requests_are_limited_only_by_max_steps(ask, queries):
+    model = ScriptedModel(*[says("", (f"c{i}", "not json")) for i in range(10)])
+    result = ask("Status of my order?", model, max_steps=5)
+    assert result.stop_reason is StopReason.MAX_STEPS
+    assert result.model_calls == 5
+    assert queries == []
+
+
+def test_the_next_customer_message_starts_with_a_fresh_guard_and_budget(ask):
+    stuck = ScriptedModel(*[says("", (f"c{i}", order(MISSING))) for i in range(2)])
+    first = ask("Status of #W9999?", stuck, max_steps=2)
+    assert first.stop_reason is StopReason.LOOP_DETECTED
+
+    # Same number again: one lookup is a new question, not a third repeat.
+    model = ScriptedModel(
+        says("", ("d1", order(MISSING))), says("I still can't find that order.")
+    )
+    second = ask("It is #W9999, I'm sure", model, history=first.history, max_steps=2)
+
+    assert second.stop_reason is StopReason.ANSWERED
+    assert second.model_calls == 2

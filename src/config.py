@@ -64,7 +64,7 @@ class LlmSettings(Strict):
 
 
 class AgentSettings(Strict):
-    # A ceiling on model turns, so a confused conversation ends.
+    # A ceiling on model calls per customer message, so a confused turn ends.
     max_steps: int = Field(ge=1)
     # Identical lookups against unchanged state before the agent must speak.
     max_repeated_calls: int = Field(ge=1)

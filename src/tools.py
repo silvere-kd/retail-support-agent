@@ -19,6 +19,8 @@ class ToolError(StrEnum):
     ORDER_NOT_FOUND = "order_not_found"
     INVALID_ARGUMENTS = "invalid_arguments"
     UNKNOWN_TOOL = "unknown_tool"
+    # Set by agent.py, never by run_tool: the lookup was not attempted.
+    SKIPPED_AFTER_LIMIT = "skipped_after_limit"
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,10 @@ class ToolResult:
     ok: bool
     order: dict[str, str] | None = None
     error: ToolError | None = None
+    # What the model asked for, as opposed to order["order_id"], which is what
+    # the database returned. Set on a miss too, so the loop guard can tell two
+    # missing orders apart. Stays out of to_payload.
+    requested_order_id: str | None = None
 
     def to_payload(self) -> dict[str, object]:
         """The JSON object handed back to the model."""
@@ -81,11 +87,17 @@ def run_tool(
     # order and another customer's order are the same answer.
     order = get_order_for_customer(db, order_id=order_id, customer_id=customer_id)
     if order is None:
-        return ToolResult(False, error=ToolError.ORDER_NOT_FOUND)
+        return ToolResult(
+            False, error=ToolError.ORDER_NOT_FOUND, requested_order_id=order_id
+        )
 
     # Only what the conversation needs. The payment source stays out of the
     # model's context: workflow.py reads it when it assesses eligibility.
-    return ToolResult(True, order={"order_id": order.order_id, "status": order.status})
+    return ToolResult(
+        True,
+        order={"order_id": order.order_id, "status": order.status},
+        requested_order_id=order_id,
+    )
 
 
 def _order_id(arguments: object) -> str | None:
