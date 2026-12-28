@@ -2,24 +2,12 @@ import json
 
 import pytest
 
-from store import import_orders, init_db, open_db
-from test_store import FIXTURE, OWNER, STRANGER  # noqa: F401
+from conftest import OWNER, STRANGER
 from tools import GET_ORDER_DETAILS, TOOLS, ToolError, ToolResult, run_tool
 
 OWNED = "#W1001"
 THEIRS = "#W1003"   # belongs to STRANGER
 MISSING = "#W9999"
-
-
-@pytest.fixture
-def db(tmp_path):
-    path = tmp_path / "db.json"
-    path.write_text(json.dumps(FIXTURE), encoding="utf-8")
-    connection = open_db(tmp_path / "sandbox.db")
-    init_db(connection)
-    import_orders(connection, path)
-    yield connection
-    connection.close()
 
 
 def call(db, arguments, name="get_order_details", customer_id=OWNER):

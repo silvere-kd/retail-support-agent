@@ -1,8 +1,8 @@
 import pytest
 
+from conftest import OWNER, STRANGER
 from eligibility import Decision, RefundTiming
-from store import get_order_for_customer, import_orders, init_db, open_db
-from test_store import FIXTURE, OWNER, STRANGER  # noqa: F401  (shared fixture data)
+from store import get_order_for_customer, open_db
 from workflow import (
     StaleProposal,
     UnknownOrder,
@@ -15,32 +15,6 @@ CARD_ORDER = "#W1001"        # pending, credit_card
 GIFT_ORDER = "#W1002"        # pending, gift_card
 CANCELLED_ORDER = "#W1004"   # already cancelled
 AT = "2026-12-23T10:00:00+00:00"
-
-
-@pytest.fixture
-def source_file(tmp_path):
-    import json
-
-    path = tmp_path / "db.json"
-    path.write_text(json.dumps(FIXTURE), encoding="utf-8")
-    return path
-
-
-@pytest.fixture
-def db_path(tmp_path, source_file):
-    path = tmp_path / "sandbox.db"
-    db = open_db(path)
-    init_db(db)
-    import_orders(db, source_file)
-    db.close()
-    return path
-
-
-@pytest.fixture
-def db(db_path):
-    connection = open_db(db_path)
-    yield connection
-    connection.close()
 
 
 def status_of(db, order_id, customer_id=OWNER):
