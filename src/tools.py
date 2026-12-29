@@ -19,6 +19,26 @@ def get_order_status(db: dict, order_id: str, user_id: str) -> dict[str, str] | 
 
     return {"order_id": order_id, "status": requested_order["status"]}
 
-
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_order_status",
+            "description": ("Get the current status of one of the customer's orders. "
+                            "Returns only the order id and its status. "
+                            "If the customer has not given an order id, ask for it."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "order_id": {
+                        "type": "string",
+                        "description": "The order id provided by the customer."
+                    }
+                },
+                "required": ["order_id"]
+            },
+        },
+    },
+]
 
 
