@@ -19,3 +19,7 @@ def test_existing_order_and_wrong_customer():
 
 def test_nonexisting_order():
     assert get_order_status(db, NONEXISTING_ORDER, CORRECT_CUSTOMER) is None
+
+def test_order_id_without_hash():
+    order_id = EXISTING_ORDER.removeprefix("#")
+    assert get_order_status(db, order_id, CORRECT_CUSTOMER) == {"order_id": EXISTING_ORDER, "status": "processed"}
