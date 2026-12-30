@@ -46,14 +46,19 @@ if __name__ == "__main__":
 
         if reply.tool_calls:
             # The model asked for tools: run each one
+            messages.append(reply)            
             for tool_call in reply.tool_calls:
                 tool_name = tool_call.function.name
                 arguments = json.loads(tool_call.function.arguments)
 
                 tool_function = TOOL_FUNCTIONS[tool_name]
                 tool_result = tool_function(db, arguments["order_id"], customer_id)
+                if tool_result is None:
+                    tool_result = {"error": "No order with this id was found on the customer's account."}
+
+                messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": json.dumps(tool_result)})
                 print(f"Tool result: {tool_result}")
-        else:
-            # The model answered with text
-            messages.append({"role": "assistant", "content": reply.content})
-            print(f"Assistant: {reply.content}")
+
+            reply = ask(messages)
+        messages.append({"role": "assistant", "content": reply.content})
+        print(f"Assistant: {reply.content}")
