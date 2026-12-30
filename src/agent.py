@@ -5,6 +5,12 @@ from tools import load_db, TOOL_FUNCTIONS
 from pathlib import Path
 
 
+MAX_MODEL_CALLS = 5
+FALLBACK_MESSAGE = (
+    "I'm sorry, I couldn't complete your request. "
+    "Please try again or contact our support team."
+)
+
 class AgentState(TypedDict):
     messages: list[dict]
     model_calls: int
@@ -50,8 +56,15 @@ def execute_tools(state: AgentState, db: dict, customer_id: str) -> AgentState:
 
 def route_after_model(state: AgentState) -> str:
     if state["messages"][-1].get("tool_calls"):
+        if state["model_calls"] >= MAX_MODEL_CALLS:
+            return "handle_limit"
+        
         return "execute_tools"
     return "end"
+
+def handle_limit(state: AgentState) -> AgentState:
+    fallback = {"role": "assistant", "content": FALLBACK_MESSAGE}
+    return {"messages": state["messages"][:-1] + [fallback], "model_calls": state["model_calls"]}
 
 if __name__ == "__main__":
     DB_PATH = Path("data/retail/db.json")
