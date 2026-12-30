@@ -48,7 +48,10 @@ def execute_tools(state: AgentState, db: dict, customer_id: str) -> AgentState:
     return {"messages": state["messages"] + tool_messages, 
             "model_calls":state["model_calls"]} 
 
-
+def route_after_model(state: AgentState) -> str:
+    if state["messages"][-1].get("tool_calls"):
+        return "execute_tools"
+    return "end"
 
 if __name__ == "__main__":
     DB_PATH = Path("data/retail/db.json")
